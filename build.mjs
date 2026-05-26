@@ -4,8 +4,10 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const srcDir = new URL("./src/", import.meta.url).pathname;
+const rootDir = path.dirname(fileURLToPath(import.meta.url));
+const srcDir = path.join(rootDir, "src");
 
 // Module order (respects dependency graph — leaves first)
 const modules = [
@@ -141,5 +143,5 @@ const output = [
   ...allLines,
 ].join("\n");
 
-fs.writeFileSync(new URL("./claude-native.mjs", import.meta.url).pathname, output);
+fs.writeFileSync(path.join(rootDir, "claude-native.mjs"), output);
 console.log(`Built claude-native.mjs (${(output.length / 1024).toFixed(1)}KB, ${output.split("\n").length} lines)`);

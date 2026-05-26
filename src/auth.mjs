@@ -1,8 +1,110 @@
 import { spawn, execSync } from "child_process";
 import { randomUUID, createHash } from "crypto";
 import { createServer } from "http";
+import fs from "fs";
 import os from "os";
+import path from "path";
 import { log, sleep } from "./utils.mjs";
+
+const OPENAI_CREDENTIALS_SERVICE = "Claude Native OpenAI-credentials";
+const CLAUDE_CREDENTIALS_SERVICE = "Claude Code-credentials";
+
+function shouldUseMacKeychain() {
+  return process.platform === "darwin";
+}
+
+function getCredentialsDir() {
+  if (process.platform === "win32") {
+    return path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "cloclo");
+  }
+  return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "cloclo");
+}
+
+function getCredentialsFilePath(service) {
+  const slug = service.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  return path.join(getCredentialsDir(), `${slug}.json`);
+}
+
+function writeCredentialsFile(service, data) {
+  const dir = getCredentialsDir();
+  const file = getCredentialsFilePath(service);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(data, null, 2), "utf-8");
+}
+
+function readCredentialsFile(service) {
+  const file = getCredentialsFilePath(service);
+  if (!fs.existsSync(file)) return null;
+  return JSON.parse(fs.readFileSync(file, "utf-8"));
+}
+
+function deleteCredentialsFile(service) {
+  const file = getCredentialsFilePath(service);
+  if (!fs.existsSync(file)) return false;
+  fs.unlinkSync(file);
+  return true;
+}
+
+function saveCredentials(service, data) {
+  if (shouldUseMacKeychain()) {
+    const user = process.env.USER || os.userInfo().username;
+    const payload = JSON.stringify(data);
+    const hex = Buffer.from(payload).toString("hex");
+    execSync(
+      `security add-generic-password -U -a "${user}" -s "${service}" -X "${hex}"`,
+      { stdio: ["pipe", "pipe", "pipe"] }
+    );
+    return;
+  }
+
+  writeCredentialsFile(service, data);
+}
+
+function readCredentials(service) {
+  if (shouldUseMacKeychain()) {
+    try {
+      const user = process.env.USER || os.userInfo().username;
+      const raw = execSync(
+        `security find-generic-password -a "${user}" -w -s "${service}"`,
+        { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] }
+      ).trim();
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    return readCredentialsFile(service);
+  } catch {
+    return null;
+  }
+}
+
+function deleteCredentials(service) {
+  if (shouldUseMacKeychain()) {
+    try {
+      const user = process.env.USER || os.userInfo().username;
+      execSync(
+        `security delete-generic-password -a "${user}" -s "${service}"`,
+        { stdio: ["pipe", "pipe", "pipe"] }
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  try {
+    return deleteCredentialsFile(service);
+  } catch {
+    return false;
+  }
+}
+
+function credentialStoreLabel() {
+  return shouldUseMacKeychain() ? "macOS keychain" : `credentials file (${getCredentialsDir()})`;
+}
 
 // ── OpenAI OAuth ────────────────────────────────────────────────
 //
@@ -80,41 +182,23 @@ export async function openaiOAuthLogin() {
 
   const tokens = await tokenResp.json();
 
-  // Save to macOS keychain
-  const user = process.env.USER || os.userInfo().username;
-  const service = "Claude Native OpenAI-credentials";
-  const payload = JSON.stringify({
+  const payload = {
     access_token: tokens.access_token,
     refresh_token: tokens.refresh_token,
     expires_at: Date.now() + (tokens.expires_in || 3600) * 1000,
-  });
+  };
 
-  try {
-    execSync(`security delete-generic-password -a "${user}" -s "${service}"`, { stdio: ["pipe", "pipe", "pipe"] });
-  } catch { /* no existing entry */ }
-  execSync(
-    `security add-generic-password -a "${user}" -s "${service}" -w '${payload.replace(/'/g, "'\\''")}'`,
-    { stdio: ["pipe", "pipe", "pipe"] }
-  );
+  saveCredentials(OPENAI_CREDENTIALS_SERVICE, payload);
 
-  process.stderr.write(`\nOpenAI credentials saved to macOS keychain.\n`);
+  process.stderr.write(`\nOpenAI credentials saved to ${credentialStoreLabel()}.\n`);
   return tokens.access_token;
 }
 
 export async function getOpenAIAccessToken(verbose = false) {
-  const user = process.env.USER || os.userInfo().username;
-  const service = "Claude Native OpenAI-credentials";
-
-  let raw;
-  try {
-    raw = execSync(`security find-generic-password -a "${user}" -s "${service}" -w`, {
-      encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"],
-    }).trim();
-  } catch {
+  const creds = readCredentials(OPENAI_CREDENTIALS_SERVICE);
+  if (!creds) {
     throw new Error("No OpenAI credentials found. Run --openai-login first.");
   }
-
-  const creds = JSON.parse(raw);
 
   // Check if token is expired → refresh
   if (creds.expires_at && Date.now() > creds.expires_at - 60000 && creds.refresh_token) {
@@ -136,21 +220,17 @@ export async function getOpenAIAccessToken(verbose = false) {
     if (tokens.refresh_token) creds.refresh_token = tokens.refresh_token;
     creds.expires_at = Date.now() + (tokens.expires_in || 3600) * 1000;
 
-    const payload = JSON.stringify(creds);
-    try { execSync(`security delete-generic-password -a "${user}" -s "${service}"`, { stdio: ["pipe", "pipe", "pipe"] }); } catch { /* ignore: old entry may not exist */ }
-    execSync(`security add-generic-password -a "${user}" -s "${service}" -w '${payload.replace(/'/g, "'\\''")}'`, { stdio: ["pipe", "pipe", "pipe"] });
+    saveCredentials(OPENAI_CREDENTIALS_SERVICE, creds);
   }
 
   return creds.access_token;
 }
 
 export function openaiOAuthLogout() {
-  try {
-    const user = process.env.USER || os.userInfo().username;
-    execSync(`security delete-generic-password -a "${user}" -s "Claude Native OpenAI-credentials"`, { stdio: ["pipe", "pipe", "pipe"] });
-    process.stderr.write("OpenAI credentials removed from keychain.\n");
-  } catch {
-    process.stderr.write("No OpenAI credentials found in keychain.\n");
+  if (deleteCredentials(OPENAI_CREDENTIALS_SERVICE)) {
+    process.stderr.write(`OpenAI credentials removed from ${credentialStoreLabel()}.\n`);
+  } else {
+    process.stderr.write(`No OpenAI credentials found in ${credentialStoreLabel()}.\n`);
   }
 }
 
@@ -160,17 +240,7 @@ export const OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 export const OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
 
 export function readKeychainCredentials() {
-  try {
-    const user = process.env.USER || os.userInfo().username;
-    const service = "Claude Code-credentials";
-    const raw = execSync(
-      `security find-generic-password -a "${user}" -w -s "${service}"`,
-      { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] }
-    ).trim();
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
+  return readCredentials(CLAUDE_CREDENTIALS_SERVICE);
 }
 
 export async function refreshOAuthToken(refreshToken) {
@@ -208,7 +278,7 @@ export async function getOAuthAccessToken(verbose) {
     const refreshed = await refreshOAuthToken(oauth.refreshToken);
     accessToken = refreshed.access_token;
 
-    // Update keychain with new tokens
+    // Update stored credentials
     const newCreds = {
       ...creds,
       claudeAiOauth: {
@@ -220,17 +290,10 @@ export async function getOAuthAccessToken(verbose) {
     };
 
     try {
-      const user = process.env.USER || os.userInfo().username;
-      const service = "Claude Code-credentials";
-      const payload = JSON.stringify(newCreds);
-      const hex = Buffer.from(payload).toString("hex");
-      execSync(
-        `security add-generic-password -U -a "${user}" -s "${service}" -X "${hex}"`,
-        { stdio: ["pipe", "pipe", "pipe"] }
-      );
-      if (verbose) log("OAuth token refreshed and saved to keychain");
+      saveKeychainCredentials(newCreds);
+      if (verbose) log(`OAuth token refreshed and saved to ${credentialStoreLabel()}`);
     } catch (e) {
-      if (verbose) log(`Warning: could not update keychain: ${e.message}`);
+      if (verbose) log(`Warning: could not update stored credentials: ${e.message}`);
     }
   } else {
     if (verbose) log(`OAuth token valid (${Math.floor(expiresIn)}s remaining, plan: ${oauth.subscriptionType})`);
@@ -267,14 +330,7 @@ export function openBrowser(url) {
 }
 
 export function saveKeychainCredentials(data) {
-  const user = process.env.USER || os.userInfo().username;
-  const service = "Claude Code-credentials";
-  const payload = JSON.stringify(data);
-  const hex = Buffer.from(payload).toString("hex");
-  execSync(
-    `security add-generic-password -U -a "${user}" -s "${service}" -X "${hex}"`,
-    { stdio: ["pipe", "pipe", "pipe"] }
-  );
+  saveCredentials(CLAUDE_CREDENTIALS_SERVICE, data);
 }
 
 export async function oauthLogin() {
@@ -403,7 +459,7 @@ export async function oauthLogin() {
   // Parse scopes
   const scopes = tokens.scope ? tokens.scope.split(" ").filter(Boolean) : OAUTH_SCOPES.split(" ");
 
-  // Save to keychain
+  // Save credentials
   const credsToSave = {
     claudeAiOauth: {
       accessToken: tokens.access_token,
@@ -431,20 +487,14 @@ export async function oauthLogin() {
     process.stderr.write(`Org: ${accountInfo.organization.organization_name}\n`);
   }
   process.stderr.write(`Scopes: ${scopes.join(", ")}\n`);
-  process.stderr.write(`\nCredentials saved to macOS keychain.\n`);
+  process.stderr.write(`\nCredentials saved to ${credentialStoreLabel()}.\n`);
   process.stderr.write(`Run \x1b[1mcloclo\x1b[0m to start.\n`);
 }
 
 export function oauthLogout() {
-  try {
-    const user = process.env.USER || os.userInfo().username;
-    const service = "Claude Code-credentials";
-    execSync(
-      `security delete-generic-password -a "${user}" -s "${service}"`,
-      { stdio: ["pipe", "pipe", "pipe"] }
-    );
-    process.stderr.write("Logged out. Credentials removed from keychain.\n");
-  } catch {
-    process.stderr.write("No credentials found in keychain.\n");
+  if (deleteCredentials(CLAUDE_CREDENTIALS_SERVICE)) {
+    process.stderr.write(`Logged out. Credentials removed from ${credentialStoreLabel()}.\n`);
+  } else {
+    process.stderr.write(`No credentials found in ${credentialStoreLabel()}.\n`);
   }
 }
